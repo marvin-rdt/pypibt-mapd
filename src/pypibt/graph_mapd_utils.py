@@ -180,61 +180,65 @@ def parse_transport_matrix(tm_file: str) -> TransportMatrix:
 
 @dataclass
 class GraphDistTable:
-    """Lazy BFS distance table for a directed graph.
+    """Distance-weighted shortest-path table for a directed graph.
 
-    Computes the minimum number of hops from any node to a fixed *goal* node.
-    BFS is performed on the **reverse** adjacency list so that
-    ``table[v]`` correctly represents ``dist(v → goal)`` on a directed graph.
+    Computes the minimum *physical distance* (sum of edge lengths) from any
+    node to a fixed *goal* node using Dijkstra on the **reverse** adjacency
+    list so that ``table[v]`` correctly represents the shortest-path distance
+    ``dist(v → goal)`` on a directed graph.
 
-    Distances are computed on demand and cached; subsequent queries for already-
-    visited nodes are O(1).
+    All distances are computed eagerly at construction time (single-source
+    Dijkstra from *goal* on the reversed graph).  Subsequent ``get()`` calls
+    are O(1) lookups.
 
     Attributes:
         rev_adjacency: Reverse adjacency (NodeIdx -> predecessor NodeIdxs).
         num_nodes: Total number of nodes in the graph.
         goal: Goal node index.
-        Q: BFS frontier (lazy evaluation).
-        table: ``table[v] = dist(v → goal)``.  Initialised to ``num_nodes``
-            (used as ∞ sentinel, analogous to ``grid.size`` in DistTable).
+        edge_lengths: (from_idx, to_idx) -> physical edge length.
+        table: ``table[v] = dist(v → goal)`` in metres.  ``inf`` when
+            *goal* is unreachable from *v*.
     """
 
     rev_adjacency: dict[NodeIdx, list[NodeIdx]]
     num_nodes: int
     goal: NodeIdx
-    Q: deque = field(init=False)
+    edge_lengths: dict[tuple[NodeIdx, NodeIdx], float]
     table: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
-        self.Q = deque([self.goal])
-        self.table = np.full(self.num_nodes, self.num_nodes, dtype=int)
-        self.table[self.goal] = 0
+        import heapq
+        self.table = np.full(self.num_nodes, np.inf, dtype=float)
+        self.table[self.goal] = 0.0
+        # Dijkstra on the reverse graph.  An edge u→v in the original graph
+        # is stored as rev_adjacency[v] containing u.  To compute dist(v→goal)
+        # we relax *original* edges backwards: for each settled node u, look
+        # at its reverse-neighbours v (meaning v→u exists in the original
+        # graph with length edge_lengths[(v, u)]).  Relaxing gives
+        # dist(v→goal) ≤ dist(u→goal) + len(v→u).
+        pq: list[tuple[float, NodeIdx]] = [(0.0, self.goal)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if d > self.table[u]:
+                continue
+            for v in self.rev_adjacency.get(u, []):
+                # v→u is an original edge; its length is edge_lengths[(v, u)]
+                w = self.edge_lengths.get((v, u), 0.0)
+                nd = d + w
+                if nd < self.table[v]:
+                    self.table[v] = nd
+                    heapq.heappush(pq, (nd, v))
 
-    def get(self, target: NodeIdx) -> int:
-        """Return the minimum hop count from *target* to the goal node.
+    def get(self, target: NodeIdx) -> float:
+        """Return the shortest physical distance from *target* to the goal.
 
         Args:
             target: Source node index.
 
         Returns:
-            Hop distance ``dist(target → goal)``.  Returns ``num_nodes`` when
-            *target* is out of range or the goal is unreachable from *target*.
+            Shortest-path distance ``dist(target → goal)`` in metres.
+            Returns ``inf`` when *target* is out of range or unreachable.
         """
         if target < 0 or target >= self.num_nodes:
-            return self.num_nodes
-
-        # Already computed
-        if int(self.table[target]) < self.num_nodes:
-            return int(self.table[target])
-
-        # BFS on reverse graph: a predecessor v of u can reach goal via u
-        while self.Q:
-            u = self.Q.popleft()
-            d = int(self.table[u])
-            for v in self.rev_adjacency.get(u, []):
-                if d + 1 < self.table[v]:
-                    self.table[v] = d + 1
-                    self.Q.append(v)
-            if u == target:
-                return d
-
-        return self.num_nodes
+            return float("inf")
+        return float(self.table[target])

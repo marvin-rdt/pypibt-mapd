@@ -166,7 +166,7 @@ class GraphMAPDInstance:
         graph: The LIF graph.
         transport_matrix: Material flow specification.
         num_agents: Number of agents (determines queue count and queue length).
-        task_num: Total tasks (rounded up to ``num_agents`` Ã— ``tasks_per_agent``).
+        task_num: Total tasks (rounded up to ``num_agents`` ``tasks_per_agent``).
         tasks_per_agent: Tasks in each agentâ€™s queue (equal for all agents).
         current_timestep: Current simulation step.
         agent_task_queues: Per-agent ordered task lists (indexed by agent id).
@@ -510,16 +510,18 @@ class GraphMAPD:
 
         fleet_avg_edge = total_dist / total_moves if total_moves > 0 else 0.0
 
-        # Per-agent physical time (move_time = distance/v; wait_time = waits * own_avg_edge/v)
+        # Per-agent physical time:
+        #   move_time = distance / v  (exact, uses actual edges traversed)
+        #   wait_time = waits * fleet_avg_edge / v  (fleet average so that
+        #       identical wait-step counts always map to the same physical
+        #       duration, removing per-agent edge-mix bias)
         agent_move_times_s: list[float] = []
         agent_wait_times_s: list[float] = []
         for a in agents:
             d = adj_dists[a.id]
-            m = adj_moves[a.id]
             w = adj_waits[a.id]
-            own_avg = (d / m) if m > 0 else fleet_avg_edge
             agent_move_times_s.append(d / velocity)
-            agent_wait_times_s.append(w * own_avg / velocity)
+            agent_wait_times_s.append(w * fleet_avg_edge / velocity)
         agent_flowtimes_s = [
             agent_move_times_s[a.id] + agent_wait_times_s[a.id] for a in agents
         ]
@@ -758,7 +760,7 @@ class GraphMAPD:
 
     def _update_task_states(self, agents: list[GraphAgent]) -> None:
         for agent in agents:
-            if agent.is_assigned():
+            if agent.task is not None:
                 if agent.v_now == agent.task.node_delivery:
                     agent.task.timestep_finished = self.instance.current_timestep
                     self.instance.tasks_assigned.remove(agent.task)
@@ -769,7 +771,7 @@ class GraphMAPD:
                     agent.g = agent.v_now
                     agent.elapsed = 0
 
-            elif agent.is_targeting():
+            elif agent.target_task is not None:
                 if agent.v_now == agent.target_task.node_pickup:
                     self._assign_task(agent, agent.target_task)
 
@@ -867,12 +869,15 @@ class GraphMAPD:
         agent.v_next = agent.v_now
         return False
 
-    def _get_path_dist(self, start: NodeIdx, goal: NodeIdx) -> int:
-        if self._dist_cache[goal] is None:
-            self._dist_cache[goal] = GraphDistTable(
-                self.graph.rev_adjacency, self.graph.num_nodes, goal
+    def _get_path_dist(self, start: NodeIdx, goal: NodeIdx) -> float:
+        table = self._dist_cache[goal]
+        if table is None:
+            table = GraphDistTable(
+                self.graph.rev_adjacency, self.graph.num_nodes, goal,
+                self.graph.edge_lengths,
             )
-        return self._dist_cache[goal].get(start)
+            self._dist_cache[goal] = table
+        return table.get(start)
 
     def _priority_key(self, agent: GraphAgent) -> tuple:
         # Agents currently inside a dead-end corridor get the highest tier so
@@ -1151,82 +1156,3 @@ def is_valid_graph_mapd_solution(
             return False
 
     return True
-
-    dirname = os.path.dirname(output_file)
-    if dirname:
-        os.makedirs(dirname, exist_ok=True)
-
-    def nid(idx: NodeIdx) -> str:
-        return graph.node_ids[idx]
-
-    N = len(solution[0]) if solution else 0
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        # Header
-        f.write(f"agents={N}\n")
-        f.write(f"timesteps={len(solution) - 1}\n")
-        f.write(f"tasks_completed={stats.get('tasks_completed', len(completed_tasks))}\n")
-        f.write(f"tasks_requested={stats.get('tasks_requested', '?')}\n")
-        f.write(
-            f"total_agent_distance_m={stats.get('total_agent_distance_m', 0.0):.4f}\n"
-        )
-        f.write(
-            f"total_agent_move_steps={stats.get('total_agent_move_steps', 0)}\n"
-        )
-        f.write(
-            f"total_agent_wait_steps={stats.get('total_agent_wait_steps', 0)}\n"
-        )
-        f.write(
-            f"congestion_rate={stats.get('congestion_rate', 0.0):.4f}\n"
-        )
-        f.write(
-            f"avg_used_edge_length_m={stats.get('avg_used_edge_length_m', 0.0):.4f}\n"
-        )
-        f.write(
-            f"avg_slot_duration_s={stats.get('avg_slot_duration_s', 0.0):.6f}\n"
-        )
-        f.write(
-            f"makespan_s={stats.get('makespan_s', 0.0):.4f}\n"
-        )
-        f.write(
-            f"fleet_time_s={stats.get('fleet_time_s', 0.0):.4f}\n"
-        )
-        f.write(
-            f"fleet_utilisation={stats.get('fleet_utilisation', 0.0):.4f}\n"
-        )
-        f.write(
-            f"throughput_tasks_per_m={stats.get('throughput_tasks_per_m', 0.0):.6f}\n"
-        )
-        f.write(
-            f"throughput_tasks_per_slot_m={stats.get('throughput_tasks_per_slot_m', 0.0):.6f}\n"
-        )
-        f.write(
-            f"throughput_tasks_per_s={stats.get('throughput_tasks_per_s', 0.0):.4f}\n"
-        )
-        f.write(
-            f"routing_overhead={stats.get('routing_overhead', 0.0):.4f}\n"
-        )
-
-        # Trajectories
-        for t, config in enumerate(solution):
-            node_str = ",".join(nid(v) for v in config)
-            if agent_goals and t < len(agent_goals):
-                goal_str = ",".join(
-                    f"{nid(g)}:{s}" for g, s in agent_goals[t]
-                )
-                f.write(f"{t}:{node_str}  # goals:{goal_str}\n")
-            else:
-                f.write(f"{t}:{node_str}\n")
-
-        # Task log
-        if completed_tasks:
-            f.write(
-                "\n# tasks: id,agent_id,from_station,to_station,"
-                "pickup_node,delivery_node,t_appear,t_finished\n"
-            )
-            for agent_id, task in sorted(completed_tasks, key=lambda x: x[1].id):
-                f.write(
-                    f"{task.id},{agent_id},{task.station_from},{task.station_to},"
-                    f"{nid(task.node_pickup)},{nid(task.node_delivery)},"
-                    f"{task.timestep_appear},{task.timestep_finished}\n"
-                )
