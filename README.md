@@ -10,11 +10,11 @@ This repository combines:
 - **MAPD implementation**: Translated from the C++ version in [pibt2](https://github.com/Kei18/pibt2) by Keisuke Okumura
 - **Graph MAPD implementation**: Extended for directed graphs loaded from LIF files, with physical edge lengths and transport-matrix-driven task demand
 
-| Problem | Description | Use when |
-|---------|-------------|----------|
-| **MAPF** | Find collision-free paths from fixed starts to fixed goals on a grid | One-shot path planning |
-| **MAPD** | Agents continuously pick up and deliver tasks on a grid map | Warehouse automation, logistics loops |
-| **Graph MAPD** | MAPD on a directed graph loaded from a LIF file, with physical edge lengths and transport-matrix-driven task demand | Industrial mobile robot fleets with real layouts |
+| Problem | Description |
+|---------|-------------|
+| **MAPF** | Find collision-free paths from fixed starts to fixed goals on a grid |
+| **MAPD** | Agents continuously pick up and deliver tasks on a grid map |
+| **Graph MAPD** | MAPD on a directed graph loaded from a LIF file, with physical edge lengths and transport-matrix-driven task demand |
 
 All implementations are based on [[1]](#references).
 
@@ -26,7 +26,23 @@ PIBT is a powerful algorithm for moving hundreds of agents smoothly in real-time
 
 **MAPD (Multi-Agent Pickup and Delivery)**: Coordinate agents to continuously pick up and deliver items. Tasks appear dynamically, and agents complete them in sequence. Use this for warehouse automation, logistics, and continuous operations.
 
-**Graph MAPD**: Extends MAPD to arbitrary directed graphs (e.g. real mobile robots layouts from LIF files). Edge lengths are physical distances in metres, enabling realistic throughput metrics. Dead-end corridors are automatically detected and protected to prevent deadlocks.
+**Graph MAPD**: Extends MAPD to arbitrary directed graphs (e.g. real mobile robot layouts from LIF files). Edge lengths are physical distances in metres, enabling realistic throughput metrics. Dead-end corridors are automatically detected and protected to prevent deadlocks.
+
+### Distance Tables
+
+Each variant uses a specialised distance table that guides PIBT's move selection:
+
+| | Grid (MAPF / MAPD) | Graph MAPD |
+|---|---|---|
+| **Class** | `DistTable` | `GraphDistTable` |
+| **Algorithm** | Lazy BFS | Eager Dijkstra (min-heap) |
+| **Graph type** | Undirected 4-connected grid | Directed weighted graph |
+| **Edge weights** | Implicit (all 1) | Euclidean edge lengths (metres) |
+| **Distance unit** | Integer steps | Float metres |
+| **Computation** | On-demand — BFS expands only until the queried target is reached | All-pairs at construction — single-source Dijkstra on the **reverse** adjacency list |
+| **Query time** | Amortised O(1) after first visit | O(1) array lookup |
+
+The reverse-graph trick in `GraphDistTable` is key for directed layouts: running Dijkstra from the goal on the reversed edges correctly yields `dist(v → goal)` for every node *v*, which PIBT uses to rank candidate moves.
 
 This Python implementation makes PIBT accessible for:
 - Quick prototyping and experimentation
@@ -44,7 +60,7 @@ This Python implementation makes PIBT accessible for:
 
 <img src="assets/demo_mapd.gif" width="600" alt="MAPD Demo">
 
-**Graph MAPD – 8 agents on a directed warehouse graph**
+**Graph MAPD – 25 agents on a bi-directed graph**
 
 <img src="assets/demo_graph-mapd.gif" width="600" alt="Graph MAPD Demo">
 
@@ -81,12 +97,13 @@ Agents pick up and deliver tasks on a directed graph loaded from a
 (Layout Interchange Format) JSON file. Task demand is sampled from a transport matrix.
 
 ```sh
-uv run python app.py --mode graph-mapd --lif-file assets/graph-mapd/lif_example.json --transport-matrix assets/graph-mapd/transport_example.json -N 8 --task-num 50 -o assets/graph-mapd/output_graph-mapd.txt
+uv run python app.py --mode graph-mapd --lif-file assets/graph-mapd/lif_example.json --transport-matrix assets/graph-mapd/transport_example.json -N 25 --task-num 100 -o assets/graph-mapd/output_graph-mapd.txt
 ```
 
 Key features:
 - Graph is **directed** (one-way lanes); dead-end corridors are detected and protected automatically
 - Edge lengths are **physical distances** (metres); metrics include makespan, flowtime, and throughput in seconds
+- Distance heuristic uses **Dijkstra on the reverse graph** (`GraphDistTable`) so PIBT correctly handles weighted, directed edges
 - Task assignment: `"global"` (shared FIFO queue) or `"per_agent"` (pre-assigned round-robin)
 
 ### Visualization
