@@ -363,6 +363,10 @@ class GraphMAPD:
         self.task_mode = task_mode
         self.rng = np.random.default_rng(seed)
 
+        # Stored for re-creating the instance inside setup()
+        self._transport = transport
+        self._task_num_orig = task_num
+
         # Dead-end regions and per-node lookup (computed once at init, needed
         # before start-node selection so the constraint can be applied there).
         self.dead_ends: list[DeadEnd] = _detect_dead_ends(self.graph)
@@ -393,6 +397,10 @@ class GraphMAPD:
 
         # Edge usage counter: (from_idx, to_idx) -> number of traversals
         self.edge_usage: dict[tuple[NodeIdx, NodeIdx], int] = {}
+
+        # Step-wise execution state
+        self._blocked_nodes: set[NodeIdx] = set()  # Node IDs treated as walls
+        self._agents: list[GraphAgent] | None = None  # Persistent list for step_once()
 
     # ------------------------------------------------------------------
     # Public interface
@@ -564,6 +572,135 @@ class GraphMAPD:
         }
 
         return self.solution
+
+    def update_blocked(self, blocked_nodes: set[NodeIdx]) -> None:
+        """Set nodes that are temporarily impassable.
+
+        Called by external controllers (e.g. PIBTAdapter) before every
+        ``step_once()``.  Blocked nodes are treated identically to dead-end
+        entrance guards — no agent will be assigned a blocked node as its
+        next position.
+
+        Args:
+            blocked_nodes: Set of integer :data:`NodeIdx` values to treat as
+                           impassable.  Pass an empty set to clear all dynamic
+                           blocks.
+        """
+        self._blocked_nodes = blocked_nodes
+
+    def setup(self, agents: list[NodeIdx], tasks: list[GraphTask]) -> None:
+        """Initialise solver state for step-wise execution.
+
+        Call this instead of ``run()`` when driving the solver via
+        ``step_once()``.  Sets up agent positions, optionally injects a task
+        list, and advances the instance to timestep 1 — exactly the same
+        initialisation that ``run()`` performs before its main loop.
+
+        Args:
+            agents: List of starting :data:`NodeIdx` values, one per agent.
+            tasks:  List of :class:`GraphTask` objects to inject into the
+                    instance as a global FIFO queue.  When non-empty, normal
+                    task generation is replaced entirely by this list so that
+                    only the supplied tasks are executed.  Pass an empty list
+                    to keep the instance's normal (original) task schedule.
+        """
+        self.starts = list(agents)
+        self.N = len(agents)
+        self.NIL = self.N
+
+        # Re-initialise occupation tables (NIL sentinel may have changed if N
+        # differs from the value passed to __init__).
+        self.occupied_now = np.full(self.graph.num_nodes, self.NIL, dtype=int)
+        self.occupied_next = np.full(self.graph.num_nodes, self.NIL, dtype=int)
+
+        # Reset solution, statistics, and history.
+        self.solution = []
+        self.completed_tasks = []
+        self.agent_goals_history = []
+        self.stats = {}
+        self.edge_usage = {}
+
+        if tasks:
+            # Re-create instance in global mode with the injected tasks.
+            # The pre-generated task list is immediately replaced by the user-
+            # supplied list so that the solver only acts on those tasks.
+            self.instance = GraphMAPDInstance(
+                self.graph, self._transport, len(tasks),
+                num_agents=self.N, seed=self.seed, task_mode="global",
+            )
+            self.instance.global_task_queue = list(tasks)
+            self.instance.task_num = len(tasks)
+        else:
+            # Re-create instance from scratch using the original parameters.
+            # Using the same seed guarantees the same task sequence as the
+            # original __init__ call.
+            self.instance = GraphMAPDInstance(
+                self.graph, self._transport, self._task_num_orig,
+                num_agents=self.N, seed=self.seed, task_mode=self.task_mode,
+            )
+
+        # Also reset the RNG so tie-breaking is reproducible per setup() call.
+        self.rng = np.random.default_rng(self.seed)
+
+        # Initialise agents and record the t=0 snapshot.
+        self._agents = self._initialize_agents()
+        self.solution.append(list(self.starts))
+        self._record_goals(self._agents)
+
+        # Advance instance to timestep 1 (may pop the first automatic tasks).
+        self.instance.update()
+
+    def step_once(self) -> bool:
+        """Execute one PIBT-MAPD timestep.
+
+        Must be called after :meth:`setup`.  The internal solver state
+        (agent positions, open tasks, priorities, distance-table cache) is
+        fully preserved between calls — this method is safe to call in a loop.
+
+        Blocked nodes set via :meth:`update_blocked` are respected during
+        this call's planning phase.
+
+        Note: Distance tables for current delivery targets are **not**
+        invalidated when those nodes appear in ``_blocked_nodes``.
+        Re-routing around a blocked delivery node relies on the planner
+        naturally choosing a longer path; the cached table for that goal
+        remains stale with respect to the blocked topology.  This is a
+        known limitation.
+
+        Returns:
+            ``True``  — tasks remain open or agents are still delivering.
+            ``False`` — all tasks have been completed; the simulation may stop.
+
+        Raises:
+            RuntimeError: If called before the solver is initialised
+                          (i.e. before :meth:`setup` has been called).
+        """
+        if self._agents is None:
+            raise RuntimeError(
+                "Solver not initialised.  Call setup() before step_once()."
+            )
+
+        agents = self._agents
+
+        # === PHASE 1: TASK ASSIGNMENT ===
+        self._assign_tasks(agents)
+
+        # === PHASE 2: PLANNING (PIBT) ===
+        self._plan_agents(agents)
+
+        # === PHASE 3: ACTING ===
+        config = self._execute_actions(agents)
+        self.solution.append(config)
+
+        # === PHASE 4: TASK STATE UPDATE ===
+        self._update_task_states(agents)
+        self._record_goals(agents)
+
+        # === PHASE 5: ENVIRONMENT UPDATE ===
+        self.instance.update()
+
+        # Return True while work remains, False once all tasks are completed.
+        return len(self.instance.tasks_completed) < self.instance.task_num
 
     def save_solution(self, output_file: str) -> None:
         """Save the solution and statistics to *output_file*."""
@@ -790,6 +927,11 @@ class GraphMAPD:
         simultaneously and causing an irrecoverable deadlock.
         """
         neighbors = self.graph.adjacency.get(agent.v_now, [])
+        # Filter dynamically blocked nodes using the same code path as the
+        # dead-end entrance guard below.  agent.v_now (stay-in-place) is always
+        # retained so an agent can wait if all exits are blocked.
+        if self._blocked_nodes:
+            neighbors = [v for v in neighbors if v not in self._blocked_nodes]
         candidates = neighbors + [agent.v_now]
 
         # Sort candidates: closer to goal first; prefer occupied over empty

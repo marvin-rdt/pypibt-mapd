@@ -169,6 +169,10 @@ class MAPD:
         self.solution: Configs = []
         self.completed_tasks: list[tuple[int, Task]] = []  # (agent_id, task)
         self.agent_goals_history: list[list[tuple[Coord, str]]] = []  # Per-timestep [(goal, status), ...]
+
+        # Step-wise execution state
+        self._blocked_nodes: set[int] = set()  # Flat-indexed node IDs treated as walls
+        self._agents: list[Agent] | None = None  # Persistent agent list for step_once()
     
     def run(self, max_timestep: int = 1000, max_comp_time: int = 60000) -> Configs:
         """Execute MAPD simulation until all tasks complete or timeout.
@@ -556,6 +560,12 @@ class MAPD:
         """
         # Get candidate next positions (neighbors + stay) - use pre-computed neighbors
         neighbors = self.neighbors_cache.get(agent.v_now, [])
+        # Filter dynamically blocked nodes using the same code path as wall filtering.
+        # Walls are excluded from neighbors_cache at init time; blocked nodes are
+        # excluded here at planning time.  agent.v_now (stay-in-place) is always retained.
+        if self._blocked_nodes:
+            w = self.grid.shape[1]
+            neighbors = [v for v in neighbors if v[0] * w + v[1] not in self._blocked_nodes]
         candidates = neighbors + [agent.v_now]
         
         # Pre-compute distances and sort keys to avoid repeated calls
@@ -662,7 +672,132 @@ class MAPD:
             priority_tier = 0  # Lowest: free/idle, should yield to others
         
         return (priority_tier, agent.elapsed, agent.tie_breaker)
-    
+
+    def update_blocked(self, blocked_nodes: set[int]) -> None:
+        """Set nodes that are temporarily impassable.
+
+        Called by external controllers (e.g. PIBTAdapter) before every
+        ``step_once()``.  Blocked nodes are treated identically to walls —
+        no agent will be assigned a blocked node as its next position.
+
+        Node IDs are flat (row-major) indices into the grid:
+        ``node_id = y * grid_width + x``.
+
+        Args:
+            blocked_nodes: Set of node IDs to treat as impassable.
+                           Pass an empty set to clear all dynamic blocks.
+        """
+        self._blocked_nodes = blocked_nodes
+
+    def setup(self, agents: list[Coord], tasks: list[Task]) -> None:
+        """Initialise solver state for step-wise execution.
+
+        Call this instead of ``run()`` when driving the solver via
+        ``step_once()``.  Sets up agent positions, injects the task queue,
+        and advances the instance to timestep 1 — exactly the same
+        initialisation that ``run()`` performs before its main loop.
+
+        Args:
+            agents: List of starting positions ``(y, x)`` for each agent.
+            tasks:  List of :class:`~pypibt.mapd_utils.Task` objects to
+                    inject directly into the instance's unassigned queue.
+                    When non-empty, automatic task generation from the
+                    instance's pre-generated schedule is disabled so that
+                    only the supplied tasks are used.  Pass an empty list
+                    to keep the instance's normal task-generation schedule.
+        """
+        # Update agent count and reservation-table sentinel value.
+        self.starts = list(agents)
+        self.N = len(agents)
+        self.NIL = self.N
+
+        # Re-initialise occupation tables (NIL may have changed if N differs
+        # from the value supplied to __init__).
+        self.occupied_now = np.full(self.grid.shape, self.NIL, dtype=int)
+        self.occupied_next = np.full(self.grid.shape, self.NIL, dtype=int)
+
+        # Reset solution and history.
+        self.solution = []
+        self.completed_tasks = []
+        self.agent_goals_history = []
+
+        # Reset the instance's task state.
+        self.instance.current_timestep = 0
+        self.instance.tasks_unassigned = []
+        self.instance.tasks_assigned = []
+        self.instance.tasks_completed = []
+
+        if tasks:
+            # Inject the provided tasks exclusively; disable automatic
+            # task generation so the solver only acts on these tasks.
+            self.instance.tasks_unassigned = list(tasks)
+            self.instance.task_num = len(tasks)
+            self.instance._tasks_generated = len(tasks)
+            self.instance._all_tasks_pregenerated = []
+        else:
+            # Restore normal task generation from the pre-generated schedule.
+            self.instance._tasks_generated = 0
+
+        # Initialise agents and record the t=0 snapshot.
+        self._agents = self._initialize_agents()
+        self.solution.append(list(self.starts))
+        self._record_agent_goals(self._agents)
+
+        # Advance instance to timestep 1 (may generate the first automatic tasks).
+        self.instance.update()
+
+    def step_once(self) -> bool:
+        """Execute one PIBT-MAPD timestep.
+
+        Must be called after :meth:`setup`.  The internal solver state
+        (agent positions, open tasks, priorities, distance-table cache) is
+        fully preserved between calls — this method is safe to call in a loop.
+
+        Blocked nodes set via :meth:`update_blocked` are respected during
+        this call's planning phase.
+
+        Note: Distance tables for current delivery targets are **not**
+        invalidated when those nodes appear in ``_blocked_nodes``.
+        Re-routing around a blocked delivery node relies on the planner
+        naturally choosing a longer path; the cached table for that goal
+        remains stale with respect to the blocked topology.  This is a
+        known limitation.
+
+        Returns:
+            ``True``  — tasks remain open or agents are still delivering.
+            ``False`` — all tasks have been completed; the simulation may stop.
+
+        Raises:
+            RuntimeError: If called before the solver is initialised
+                          (i.e. before :meth:`setup` has been called).
+        """
+        if self._agents is None:
+            raise RuntimeError(
+                "Solver not initialised.  Call setup() before step_once()."
+            )
+
+        agents = self._agents
+
+        # === PHASE 1: TASK ASSIGNMENT ===
+        self._assign_tasks(agents)
+
+        # === PHASE 2: PLANNING (PIBT) ===
+        self._plan_agents(agents)
+
+        # === PHASE 3: ACTING ===
+        config = self._execute_actions(agents)
+        self.solution.append(config)
+
+        # === PHASE 4: TASK STATE UPDATE ===
+        self._update_task_states(agents)
+        self._record_agent_goals(agents)
+
+        # === PHASE 5: ENVIRONMENT UPDATE ===
+        self.instance.update()
+
+        # Return True while work remains, False once all tasks are completed.
+        return len(self.instance.tasks_completed) < self.instance.task_num
+
     def save_solution(self, output_file: str) -> None:
         """Save MAPD solution to file with task information.
         
