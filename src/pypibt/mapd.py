@@ -118,21 +118,51 @@ class MAPD:
         https://kei18.github.io/pibt2/
     """
     
-    def __init__(self, instance_file: str, map_file: str | None = None, 
+    def __init__(self, instance_file: str | None = None, map_file: str | None = None,
                  num_agents: int | None = None, seed: int = 0):
         """Initialize MAPD solver with problem instance.
-        
+
+        ``instance_file`` is optional.  When omitted the caller must supply
+        ``map_file`` and ``num_agents`` directly, and must call
+        :meth:`setup` with the desired agent start positions and task list
+        before using :meth:`step_once`.  This is the *programmatic* path used
+        by external frameworks that own the graph, agent placement, and task generation themselves.
+
         Args:
-            instance_file: Path to MAPD instance file containing task configuration.
-            map_file: Path to map file (optional, can be in instance_file for legacy compatibility).
-            num_agents: Number of agents (optional, can be in instance_file for legacy compatibility).
-            seed: Random seed for deterministic tie-breaking and task generation (default: 0).
+            instance_file: Path to MAPD instance file.  Pass ``None`` when
+                           constructing programmatically (requires ``map_file``
+                           and ``num_agents``).
+            map_file:      Path to Moving AI ``.map`` file.  Required when
+                           ``instance_file`` is ``None``.
+            num_agents:    Number of agents.  Required when
+                           ``instance_file`` is ``None``.
+            seed:          Random seed for tie-breaking and task generation.
         """
-        # Load instance (seed passed to get_mapd_instance for start position generation)
-        (grid, starts, task_frequency, task_num, pickup_locs, 
-         delivery_locs, num_agents) = get_mapd_instance(
-            instance_file, map_file, num_agents, seed
-        )
+        if instance_file is not None:
+            # Standard path: load everything from the instance config file.
+            (grid, starts, task_frequency, task_num, pickup_locs,
+             delivery_locs, num_agents) = get_mapd_instance(
+                instance_file, map_file, num_agents, seed
+            )
+        else:
+            # Programmatic path: map and tasks are supplied via setup().
+            if map_file is None:
+                raise ValueError(
+                    "map_file must be provided when instance_file is None"
+                )
+            if not num_agents:
+                raise ValueError(
+                    "num_agents must be provided when instance_file is None"
+                )
+            from .mapf_utils import get_grid
+            from .mapd_utils import get_valid_positions
+            grid = get_grid(map_file)
+            task_frequency = 1.0         # placeholder — overridden by setup()
+            task_num = 1                 # placeholder — overridden by setup()
+            valid = get_valid_positions(grid)
+            pickup_locs = valid[:1]      # placeholder — satisfies MAPDInstance validation
+            delivery_locs = valid[-1:]   # placeholder — overridden by setup()
+            starts = []                  # overridden by setup()
         
         self.grid = grid
         self.starts = starts
@@ -569,6 +599,7 @@ class MAPD:
         candidates = neighbors + [agent.v_now]
         
         # Pre-compute distances and sort keys to avoid repeated calls
+        w = self.grid.shape[1]
         candidates_with_keys = []
         for v in candidates:
             dist = self._get_path_dist(v, agent.g)
@@ -687,6 +718,13 @@ class MAPD:
             blocked_nodes: Set of node IDs to treat as impassable.
                            Pass an empty set to clear all dynamic blocks.
         """
+        if blocked_nodes != self._blocked_nodes:
+            # The dynamic topology changed.  Distance tables are built from the
+            # static grid and do not account for _blocked_nodes, so any cached
+            # table whose shortest path passed through a newly blocked (or
+            # newly unblocked) node now holds a stale distance.  Reset the
+            # entire cache; tables are rebuilt lazily during the next step_once().
+            self.dist_tables_cache = np.empty(self.grid.shape, dtype=object)
         self._blocked_nodes = blocked_nodes
 
     def setup(self, agents: list[Coord], tasks: list[Task]) -> None:
